@@ -5,6 +5,7 @@ import { requireAuth } from "../middlewares/auth";
 import type { ChatCompletionMessageParam } from "openai/resources/chat/completions";
 import { getAI, getSecondaryAIs, checkAIHealth } from "../lib/openai";
 import { logger } from "../lib/logger";
+import { runAISequential, settleAISequential, aiFailureMessage } from "../lib/ai-request-flow";
 import { extractUrls, analyzeUrls, formatUrlAnalysisForPrompt } from "../lib/url-analyzer";
 import { jobSimilarityScore } from "../lib/similarity";
 import { consumeAnalysisQuota, syncSubscription } from "../lib/subscription-limits";
@@ -103,11 +104,11 @@ router.post("/analyses", requireAuth, async (req, res): Promise<void> => {
 
   runAnalysis(analysis.id, resume, company).catch(async (err) => {
     logger.error({ err, analysisId: analysis.id }, "Analysis failed");
-    const detail = err instanceof Error ? err.message : String(err);
+    const detail = aiFailureMessage(err);
     try {
       await db.update(analysesTable).set({
         status: "failed",
-        errorMessage: `AI 심사 중 오류가 발생했습니다. 관리자에게 문의해주세요. (원인: ${detail})`,
+        errorMessage: detail,
         completedAt: new Date(),
       }).where(eq(analysesTable.id, analysis.id));
     } catch (updateErr) {
@@ -169,11 +170,11 @@ router.post("/analyses/:id/retry", requireAuth, async (req, res): Promise<void> 
 
   runAnalysis(analysis.id, resume, company).catch(async (err) => {
     logger.error({ err, analysisId: analysis.id }, "Analysis retry failed");
-    const detail = err instanceof Error ? err.message : String(err);
+    const detail = aiFailureMessage(err);
     try {
       await db.update(analysesTable).set({
         status: "failed",
-        errorMessage: `AI 심사 중 오류가 발생했습니다. 관리자에게 문의해주세요. (원인: ${detail})`,
+        errorMessage: detail,
         completedAt: new Date(),
       }).where(eq(analysesTable.id, analysis.id));
     } catch (updateErr) {
@@ -199,7 +200,7 @@ router.get("/analyses/:id", requireAuth, async (req, res): Promise<void> => {
   res.json(serializeAnalysis(analysis, resume?.title, company?.name));
 });
 
-// ─── 3-parallel AI analysis ───────────────────────────────────────────────
+// ─── Sequential AI analysis ───────────────────────────────────────────────
 
 interface AIResult {
   data: Record<string, unknown>;
@@ -439,11 +440,11 @@ graduationGap 판정 규칙 (반드시 순서대로 적용):
 2. 경력사항이 전혀 없는 경우(신입): 최종학력 졸업연도를 확실히 알 수 있고 그 연도가 ${threeYearsAgo}년 이하이면 detected=true, gapType="graduation", isLongGap=true, gapYears=졸업 후 경과 년수로 설정하고 졸업 공백에 대한 대응 방안을 제시하세요.
    - 졸업연도를 알 수 없는 경우(graduationYear=0)에는 공백으로 판정하지 마세요: detected=false, gapType="", isLongGap=false로 설정하세요.`;
 
-  // 3개 AI 모델 병렬 실행
-  const [res1, res2, res3] = await Promise.all([
-    callAI([{ role: "system", content: prompt1System }, { role: "user", content: userContent }]),
-    callAI([{ role: "system", content: prompt2System }, { role: "user", content: userContent }]),
-    callAI([{ role: "system", content: prompt3System }, { role: "user", content: userContent }]),
+  // 개발키 동시 요청 한도를 고려해 세 심사를 순서대로 실행한다.
+  const [res1, res2, res3] = await runAISequential([
+    () => callAI([{ role: "system", content: prompt1System }, { role: "user", content: userContent }]),
+    () => callAI([{ role: "system", content: prompt2System }, { role: "user", content: userContent }]),
+    () => callAI([{ role: "system", content: prompt3System }, { role: "user", content: userContent }]),
   ]);
 
   const r1 = res1.data;
@@ -474,13 +475,13 @@ graduationGap 판정 규칙 (반드시 순서대로 적용):
   const modelOpinions: ModelOpinion[] = [];
 
   if (isFreeUser) {
-    // 무료 플랜: 주 모델을 두 페르소나로 병렬 실행. 각 심사관은 자기 점수를 유지한다.
-    const opinionResults = await Promise.allSettled([
-      callModelOpinion(primaryAI.openai, primaryAI.model, "모델 1(주 모델)", userContent, {
+    // 무료 플랜: 주 모델을 두 페르소나로 순차 실행. 각 심사관은 자기 점수를 유지한다.
+    const opinionResults = await settleAISequential([
+      () => callModelOpinion(primaryAI.openai, primaryAI.model, "모델 1(주 모델)", userContent, {
         systemPrompt: PERSONA_CHARACTER,
         roleLabel: "인성 평가관",
       }),
-      callModelOpinion(primaryAI.openai, primaryAI.model, "모델 1(주 모델)", userContent, {
+      () => callModelOpinion(primaryAI.openai, primaryAI.model, "모델 1(주 모델)", userContent, {
         systemPrompt: PERSONA_COMPETENCE,
         roleLabel: "역량 평가관",
       }),
@@ -497,9 +498,9 @@ graduationGap 판정 규칙 (반드시 순서대로 적용):
   } else {
     // 비무료 플랜: 기존 동작 유지 — 주 모델 종합 의견(overallScore로 대체) + 보조 모델 의견.
     const secondaryAIs = await getSecondaryAIs();
-    const opinionResults = await Promise.allSettled([
-      callModelOpinion(primaryAI.openai, primaryAI.model, "모델 1(주 모델)", userContent),
-      ...secondaryAIs.map((s) =>
+    const opinionResults = await settleAISequential([
+      () => callModelOpinion(primaryAI.openai, primaryAI.model, "모델 1(주 모델)", userContent),
+      ...secondaryAIs.map((s) => () =>
         callModelOpinion(s.openai, s.model, s.label, userContent),
       ),
     ]);

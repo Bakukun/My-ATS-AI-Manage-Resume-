@@ -79,7 +79,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <div className="text-xs text-muted-foreground truncate">{user.email}</div>
               <div className="mt-1.5">
                 <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold bg-primary/10 text-primary">
-                  {user.subscriptionStatus.toUpperCase()}
+                  {user.subscriptionStatus?.toUpperCase() ?? "확인 중"}
                 </span>
               </div>
             </div>

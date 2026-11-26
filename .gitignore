@@ -52,3 +52,15 @@ Thumbs.db
 # Docker 환경변수 (시크릿 포함 — 절대 커밋 금지)
 .env
 .env.local
+
+# Local configuration and secrets
+/.config/
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.pem
+*.key
+
+# Patch backups
+/*-backup-*/

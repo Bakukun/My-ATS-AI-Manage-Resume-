@@ -8,6 +8,7 @@ export const interviewSessionsTable = pgTable("interview_sessions", {
   resumeId: integer("resume_id").notNull(),
   companyId: integer("company_id").notNull(),
   status: text("status").notNull().default("pending"),
+  interviewFlow: text("interview_flow"),
   overallScore: integer("overall_score"),
   overallFeedback: text("overall_feedback"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),

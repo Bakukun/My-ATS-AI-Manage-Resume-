@@ -1,5 +1,7 @@
-import { useEffect, useRef, useState } from "react"
+import { useState } from "react"
+import { useQuery } from "@tanstack/react-query"
 import { toast } from "sonner"
+import { RecommendedPostings } from "./recommended-postings"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog"
@@ -54,10 +56,13 @@ export interface CareerAnalysisState {
   error: string | null
   analyzedAt: string | null
   result: CareerAnalysisResult | null
+  canAnalyze?: boolean
+  needsReanalysis?: boolean
 }
 
 interface Props {
   resumeId: number
+  resumeRevision?: string
 }
 
 const outlookBadge = (score: number) => {
@@ -66,122 +71,41 @@ const outlookBadge = (score: number) => {
   return { label: "주의", cls: "bg-red-100 text-red-700 border-red-200" }
 }
 
-export function CareerAnalysisPanel({ resumeId }: Props) {
-  const [career, setCareer] = useState<CareerAnalysisState | null>(null)
+export function CareerAnalysisPanel({ resumeId, resumeRevision = "" }: Props) {
   const [careerLoading, setCareerLoading] = useState(false)
   const [showDetails, setShowDetails] = useState(false)
-  const careerPollRef = useRef<ReturnType<typeof setInterval> | null>(null)
-  const careerLoadedRef = useRef<number | null>(null)
-
-  // ── 커리어 분석: 상태 조회 & 폴링 ──────────────────────────────────────────
-  type FetchOutcome =
-    | { kind: "ok"; data: CareerAnalysisState }
-    | { kind: "fatal" }
-    | { kind: "transient" }
-
-  const fetchCareer = async (): Promise<FetchOutcome> => {
-    if (!resumeId) return { kind: "fatal" }
-    try {
-      const res = await fetch(`/api/resumes/${resumeId}/career-analysis`, {
+  const { data: career, isPending, error: loadError, refetch } = useQuery<CareerAnalysisState>({
+    queryKey: ["career-analysis", resumeId, resumeRevision],
+    enabled: !!resumeId,
+    queryFn: async ({ signal }) => {
+      const response = await fetch(`/api/resumes/${resumeId}/career-analysis`, {
         credentials: "include",
+        signal,
       })
-      if (res.status === 401 || res.status === 403 || res.status === 404) {
-        return { kind: "fatal" }
-      }
-      if (!res.ok) return { kind: "transient" }
-      const data: CareerAnalysisState = await res.json()
-      setCareer(data)
-      return { kind: "ok", data }
-    } catch {
-      return { kind: "transient" }
-    }
-  }
-
-  const stopCareerPoll = () => {
-    if (careerPollRef.current) {
-      clearInterval(careerPollRef.current)
-      careerPollRef.current = null
-    }
-  }
-
-  const MAX_POLL_FAILURES = 5
-  const failPollAndStop = () => {
-    stopCareerPoll()
-    const msg = "커리어 분석 상태를 확인할 수 없습니다. 다시 시도해주세요."
-    setCareer((prev) => ({
-      inProgress: false,
-      error: msg,
-      analyzedAt: prev?.analyzedAt ?? null,
-      result: prev?.result ?? null,
-    }))
-    toast.error(msg)
-  }
-
-  const startCareerPoll = () => {
-    stopCareerPoll()
-    let failures = 0
-    careerPollRef.current = setInterval(async () => {
-      const outcome = await fetchCareer()
-      if (outcome.kind === "fatal") {
-        failPollAndStop()
-        return
-      }
-      if (outcome.kind === "transient") {
-        failures += 1
-        if (failures >= MAX_POLL_FAILURES) failPollAndStop()
-        return
-      }
-      // ok
-      failures = 0
-      if (!outcome.data.inProgress) {
-        stopCareerPoll()
-        if (outcome.data.error) toast.error(outcome.data.error)
-      }
-    }, 2000)
-  }
-
-  useEffect(() => {
-    if (!resumeId) {
-      setCareer(null)
-      stopCareerPoll()
-      return
-    }
-    
-    // 이력서 ID가 변경되면 상태 초기화 및 새로고침
-    if (careerLoadedRef.current !== resumeId) {
-      careerLoadedRef.current = resumeId
-      setCareer(null)
-      
-      void (async () => {
-        const outcome = await fetchCareer()
-        if (outcome.kind === "ok" && outcome.data.inProgress) startCareerPoll()
-      })()
-    }
-    return () => stopCareerPoll()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [resumeId])
+      if (!response.ok) throw new Error("커리어 분석 결과를 불러오지 못했습니다.")
+      return response.json()
+    },
+    retry: 1,
+    refetchInterval: query => query.state.data?.inProgress ? 2000 : false,
+    refetchOnWindowFocus: true,
+  })
 
   const startCareerAnalysis = async () => {
-    if (!resumeId) return
+    if (!resumeId || !career?.canAnalyze || careerLoading) return
     setCareerLoading(true)
     try {
-      const res = await fetch(`/api/resumes/${resumeId}/career-analysis`, {
+      const response = await fetch(`/api/resumes/${resumeId}/career-analysis`, {
         method: "POST",
         credentials: "include",
       })
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}))
-        throw new Error(err.error || "커리어 분석 시작에 실패했습니다")
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}))
+        throw new Error(data.error || "커리어 분석 시작에 실패했습니다.")
       }
-      setCareer((prev) => ({
-        inProgress: true,
-        error: null,
-        analyzedAt: prev?.analyzedAt ?? null,
-        result: prev?.result ?? null,
-      }))
-      startCareerPoll()
-    } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : "커리어 분석 시작에 실패했습니다")
+      await refetch()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "커리어 분석 시작에 실패했습니다.")
+      await refetch()
     } finally {
       setCareerLoading(false)
     }
@@ -206,11 +130,12 @@ export function CareerAnalysisPanel({ resumeId }: Props) {
         </CardTitle>
       </CardHeader>
       <CardContent className="space-y-6 pt-6">
-        {inProgress ? (
+        {loadError && <p role="alert" className="text-sm text-red-600">{loadError.message}</p>}
+        {(isPending || (inProgress && !result)) ? (
           <div className="rounded-xl bg-indigo-50 border border-indigo-100 px-4 py-8 flex flex-col items-center justify-center gap-4 text-sm text-indigo-700 h-64">
             <Loader2 className="w-10 h-10 animate-spin" />
-            <span className="font-medium">AI가 이력서를 분석하고 있습니다...</span>
-            <span className="text-xs opacity-80">이 작업은 약 1~2분 정도 소요됩니다.</span>
+            <span className="font-medium">{isPending ? "저장된 분석을 불러오고 있습니다…" : "AI가 이력서를 분석하고 있습니다…"}</span>
+            {!isPending && <span className="text-xs opacity-80">이 작업은 약 1~2분 정도 소요됩니다.</span>}
           </div>
         ) : !result ? (
           <div className="space-y-4 py-8">
@@ -230,7 +155,7 @@ export function CareerAnalysisPanel({ resumeId }: Props) {
               </div>
             )}
             <div className="flex justify-center mt-8">
-              <Button onClick={startCareerAnalysis} disabled={careerLoading} className="gap-2 w-full max-w-[280px]">
+              <Button onClick={startCareerAnalysis} disabled={careerLoading || inProgress || !career?.canAnalyze} className="gap-2 w-full max-w-[280px]">
                 {careerLoading
                   ? <><Loader2 className="w-4 h-4 animate-spin" />분석 준비 중…</>
                   : <><Sparkles className="w-4 h-4" />커리어 분석 시작하기</>}
@@ -240,18 +165,18 @@ export function CareerAnalysisPanel({ resumeId }: Props) {
         ) : (
           <>
             <div className="space-y-5">
+              {career?.needsReanalysis && (
+                <p role="status" className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">이력서가 수정되었습니다. 표시된 결과는 이전 저장본의 분석입니다. 다시 분석하면 수정된 내용을 반영합니다.</p>
+              )}
+              {inProgress && <p role="status" className="text-sm text-indigo-700">수정된 이력서를 분석하고 있습니다. 완료될 때까지 이전 결과를 표시합니다.</p>}
+              {career?.error && <p role="alert" className="text-sm text-red-600">{career.error}</p>}
               {result.resumeSummary && (
                 <div className="rounded-xl border border-indigo-100 bg-indigo-50/60 p-4 space-y-2">
                   <h3 className="text-sm font-bold text-indigo-800 flex items-center gap-2"><Sparkles className="w-4 h-4" />AI 요약</h3>
                   <p className="text-sm text-slate-700 leading-relaxed">{result.resumeSummary}</p>
                 </div>
               )}
-              <div className="space-y-2">
-                <h3 className="text-sm font-bold text-slate-700">추천 직업</h3>
-                <div className="flex flex-wrap gap-2">
-                  {result.recommendedJobs.slice(0, 3).map((job, i) => <Badge key={i} variant="outline" className="border-indigo-200 bg-indigo-50 text-indigo-700">{job.job} · {job.fitScore}</Badge>)}
-                </div>
-              </div>
+              <RecommendedPostings key={`${resumeId}-${career?.analyzedAt ?? ""}`} resumeId={resumeId} />
               {result.salaryGuide && (result.salaryGuide.min > 0 || result.salaryGuide.max > 0) && (
                 <div className="rounded-lg border border-emerald-100 bg-emerald-50/60 px-3.5 py-3 flex items-center justify-between gap-3">
                   <span className="text-sm font-bold text-emerald-700 flex items-center gap-2"><Banknote className="w-4 h-4" />가이드 연봉</span>
@@ -479,16 +404,25 @@ export function CareerAnalysisPanel({ resumeId }: Props) {
             <Button
               variant="outline"
               onClick={startCareerAnalysis}
-              disabled={careerLoading}
+              disabled={careerLoading || inProgress || !career?.canAnalyze}
               className="w-full gap-2 mt-4"
             >
               {careerLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
-              다시 분석하기
+              {inProgress ? "분석 중…" : career?.canAnalyze ? "다시 분석하기" : "분석 완료"}
             </Button>
 
                   </div>
                 </DialogContent>
               </Dialog>
+              <Button
+                variant="outline"
+                onClick={startCareerAnalysis}
+                disabled={careerLoading || inProgress || !career?.canAnalyze}
+                className="w-full gap-2"
+              >
+                {inProgress || careerLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+                {inProgress ? "분석 중…" : career?.canAnalyze ? "다시 분석하기" : "분석 완료"}
+              </Button>
             </div>
           </>
         )}

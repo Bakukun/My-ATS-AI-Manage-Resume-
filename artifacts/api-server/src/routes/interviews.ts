@@ -17,7 +17,11 @@ import { requireAuth } from "../middlewares/auth";
 import { getAI } from "../lib/openai";
 import { resumeHtmlToText } from "../lib/resume-text";
 
+import interviewTurnsRouter from "./interview-turns";
+import { loadInterviewFlow, interviewProgress } from "../lib/interview-flow";
+
 const router: IRouter = Router();
+router.use(interviewTurnsRouter);
 
 function parseId(params: unknown, schema: typeof GetInterviewParams) {
   return schema.safeParse(params);
@@ -48,6 +52,7 @@ async function getSessionWithQuestions(sessionId: number, userId: number) {
     resumeId: session.resumeId,
     companyId: session.companyId,
     status: session.status,
+    interviewFlow: session.interviewFlow ?? null,
     questions: questions.map((q) => ({
       id: q.id,
       question: q.question,
@@ -222,6 +227,7 @@ router.post("/interviews/:id/answers", requireAuth, async (req, res): Promise<vo
     res.status(404).json({ error: "면접 세션을 찾을 수 없습니다." });
     return;
   }
+  if (session.interviewFlow) { res.status(409).json({ error: "진행 중인 면접은 한 질문씩 답변을 제출해주세요." }); return; }
   const submittedIds = input.data.answers.map((item) => item.questionId);
   if (new Set(submittedIds).size !== submittedIds.length || submittedIds.some((id) => !session.questions.some((question) => question.id === id))) {
     res.status(400).json({ error: "이 면접 세션에 속하지 않는 질문이 포함되어 있습니다." });
@@ -254,6 +260,9 @@ router.post("/interviews/:id/evaluate", requireAuth, async (req, res): Promise<v
   if (!session) {
     res.status(404).json({ error: "면접 세션을 찾을 수 없습니다." });
     return;
+  }
+  if (session.interviewFlow && !interviewProgress(loadInterviewFlow(session.interviewFlow, session.questions), session.questions).done) {
+    res.status(400).json({ error: "기본 질문과 꼬리질문을 모두 완료한 후 평가할 수 있습니다." }); return;
   }
   if (session.questions.length === 0 || session.questions.some((question) => question.answer == null)) {
     res.status(400).json({ error: "모든 면접 질문에 답변을 제출한 후 평가할 수 있습니다." });

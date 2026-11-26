@@ -14,9 +14,9 @@ function limitFor(status: string): number {
 
 type UserRow = typeof usersTable.$inferSelect;
 
-/** 서버에 영속된 무제한 이용 권한 여부. */
+/** 개발 모드 또는 서버에 영속된 무제한 이용 권한 여부. */
 export function hasUnlimitedAnalyses(user: UserRow): boolean {
-  return user.hasUnlimitedAnalyses;
+  return process.env.NODE_ENV === "development" || user.hasUnlimitedAnalyses;
 }
 
 /** KST(UTC+9) 기준 "YYYY-M" 형태의 달력 월 키를 만든다. */
@@ -105,7 +105,7 @@ export async function consumeAnalysisQuota(
     }
 
     const synced = await syncLockedSubscription(user, new Date(), tx);
-    // 무제한 권한은 서버가 관리하는 boolean entitlement로만 판단하며 사용량을 소비하지 않는다.
+    // 개발 모드와 영속된 무제한 권한은 월간 사용량을 소비하지 않는다.
     if (hasUnlimitedAnalyses(synced)) {
       return { ok: true };
     }

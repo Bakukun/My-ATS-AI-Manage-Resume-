@@ -5,7 +5,7 @@
  * eq/and/sql 헬퍼를 최소한으로 흉내낸다. 실제 조건 평가 대신, 각 라우트가 사용하는
  * 특정 호출 패턴을 재현하여 소비/리셋/다운그레이드 동작을 검증한다.
  */
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 interface FakeUser {
   id: number;
@@ -121,7 +121,7 @@ vi.mock("@workspace/db", () => {
   };
 });
 
-import { consumeAnalysisQuota, syncSubscription } from "./subscription-limits";
+import { consumeAnalysisQuota, syncSubscription, hasUnlimitedAnalyses } from "./subscription-limits";
 
 function seed(u: Partial<FakeUser> & { id: number }): FakeUser {
   const full: FakeUser = {
@@ -270,5 +270,29 @@ describe("syncSubscription", () => {
     expect(synced.subscriptionStatus).toBe("premium");
     expect(synced.hasUnlimitedAnalyses).toBe(true);
     expect(store.get(12)!.hasUnlimitedAnalyses).toBe(true);
+  });
+});
+
+describe("개발 환경 심사 무제한", () => {
+  beforeEach(() => { store.clear(); resetTransactionQueue(); });
+  afterEach(() => vi.unstubAllEnvs());
+  it("개발 모드에서는 한도를 초과한 무료 계정도 반복 심사하며 사용량을 소비하지 않는다", async () => {
+    vi.stubEnv("NODE_ENV", "development");
+    const user = seed({ id: 100, analysesUsedThisMonth: 50 });
+    expect(hasUnlimitedAnalyses(user as never)).toBe(true);
+    for (let index = 0; index < 5; index++) expect(await consumeAnalysisQuota(100)).toEqual({ ok: true });
+    expect(store.get(100)!.analysesUsedThisMonth).toBe(50);
+    expect(store.get(100)!.subscriptionStatus).toBe("free");
+    expect(store.get(100)!.hasUnlimitedAnalyses).toBe(false);
+  });
+  it("운영 모드로 돌아가면 기존 한도를 적용한다", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    const user = seed({ id: 101, analysesUsedThisMonth: 1 });
+    expect(hasUnlimitedAnalyses(user as never)).toBe(false);
+    expect(await consumeAnalysisQuota(101)).toMatchObject({ ok: false, status: 402 });
+  });
+  it("개발 모드여도 존재하지 않는 사용자는 허용하지 않는다", async () => {
+    vi.stubEnv("NODE_ENV", "development");
+    expect(await consumeAnalysisQuota(999)).toMatchObject({ ok: false, status: 401 });
   });
 });

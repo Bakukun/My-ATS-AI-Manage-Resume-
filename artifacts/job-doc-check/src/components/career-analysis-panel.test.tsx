@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, within } from "@testing-library/react"
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import {
   CareerAnalysisPanel,
@@ -30,7 +31,7 @@ function mockCareerAnalysis(result: CareerAnalysisResult) {
 }
 
 async function openCareerAnalysisDetails(resumeId: number) {
-  render(<CareerAnalysisPanel resumeId={resumeId} />)
+  render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><CareerAnalysisPanel resumeId={resumeId} /></QueryClientProvider>)
   fireEvent.click(await screen.findByRole("button", { name: /세부 분석 보기/ }))
 }
 

@@ -33,6 +33,8 @@ type AIHealthCheckResult = Awaited<ReturnType<typeof checkAIHealth>>;
 const AI_HEALTH_PUBLIC_ERRORS: Record<Exclude<AIHealthCheckResult["code"], "ok">, string> = {
   no_key: "AI API 키가 설정되지 않았습니다. 관리자 페이지의 AI 설정에서 키를 등록해주세요.",
   auth_error: "AI API 키가 유효하지 않습니다. 관리자 페이지의 AI 설정을 확인해주세요.",
+  policy_blocked: "AI 공급자의 보안 정책으로 요청이 차단되었습니다. 공급자 측 차단 내역을 확인해주세요.",
+  access_denied: "AI 공급자가 접근을 거부했습니다. 모델 권한·계정·접근 정책을 확인해주세요.",
   unreachable: "AI 서버에 연결할 수 없습니다. AI 설정과 서버 상태를 확인해주세요.",
   config_error: "AI 설정을 불러오지 못했습니다. 잠시 후 다시 시도해주세요.",
 };

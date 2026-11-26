@@ -1,6 +1,6 @@
 import { Router, type IRouter } from "express";
-import { eq, and } from "drizzle-orm";
-import { db, resumesTable } from "@workspace/db";
+import { resumesTable } from "@workspace/db";
+import { claimCareerAnalysis, finishCareerAnalysis, getCareerState } from "../lib/career-analysis-store";
 import { requireAuth } from "../middlewares/auth";
 import { getAI, checkAIHealth } from "../lib/openai";
 import { logger } from "../lib/logger";
@@ -8,15 +8,6 @@ import { resumeHtmlToText } from "../lib/resume-text";
 import * as cheerio from "cheerio";
 
 const router: IRouter = Router();
-
-// 이력서별 커리어 분석 진행 상태(메모리) — 동시 중복 실행 방지 및 오류 노출용
-interface CareerJobState {
-  inProgress: boolean;
-  error?: string | null;
-  // 진행 중 편집이 들어오면 true — 완료 시 최신 이력서로 즉시 재실행(coalesce)
-  rerunRequested?: boolean;
-}
-const careerJobs = new Map<number, CareerJobState>();
 
 const INVALID_ANALYSIS_MESSAGE = "분석 결과가 올바르지 않습니다. 다시 시도해주세요.";
 class InvalidAnalysisError extends Error {
@@ -466,7 +457,7 @@ async function runCareerAnalysis(resume: typeof resumesTable.$inferSelect): Prom
     ],
     response_format: { type: "json_object" },
     max_completion_tokens: 16000,
-  });
+  }, { timeout: 180_000, maxRetries: 0 });
 
   const raw = response.choices[0]?.message?.content ?? "{}";
   let data: Record<string, unknown>;
@@ -493,125 +484,88 @@ async function runCareerAnalysis(resume: typeof resumesTable.$inferSelect): Prom
   return result;
 }
 
-// ─── 백그라운드 실행 (예약 + 실행) ───────────────────────────────────────
-// 예약은 동기적으로 설정된 상태에서 호출한다(경합 차단은 호출부 책임).
-function runCareerAnalysisBackground(resume: typeof resumesTable.$inferSelect): void {
-  const id = resume.id;
+type StartedAnalysis = Extract<Awaited<ReturnType<typeof claimCareerAnalysis>>, { kind: "started" }>;
 
-  // 완료(성공·실패) 후, 진행 중 편집 요청이 있었다면 최신 이력서로 즉시 재실행한다.
-  const maybeRerun = (): boolean => {
-    const state = careerJobs.get(id);
-    if (!state?.rerunRequested) return false;
-    // 예약 유지(inProgress=true) + 플래그 초기화 후 DB에서 최신본을 다시 읽어 재실행
-    careerJobs.set(id, { inProgress: true, error: null });
-    void (async () => {
-      const [fresh] = await db.select().from(resumesTable).where(eq(resumesTable.id, id));
-      if (!fresh) { careerJobs.set(id, { inProgress: false, error: null }); return; }
-      runCareerAnalysisBackground(fresh);
-    })();
-    return true;
-  };
-
-  runCareerAnalysis(resume)
-    .then(async (result) => {
-      await db.update(resumesTable).set({
-        careerAnalysisResult: JSON.stringify(result),
-        careerAnalyzedAt: new Date(),
-      }).where(and(eq(resumesTable.id, id), eq(resumesTable.userId, resume.userId)));
-      if (!maybeRerun()) careerJobs.set(id, { inProgress: false, error: null });
-    })
-    .catch((err) => {
-      logger.error({ err, resumeId: id }, "Career analysis failed");
-      const error = err instanceof InvalidAnalysisError
-        ? INVALID_ANALYSIS_MESSAGE
-        : `커리어 분석 중 오류가 발생했습니다. 관리자에게 문의해주세요. (원인: ${err instanceof Error ? err.message : String(err)})`;
-      if (!maybeRerun()) careerJobs.set(id, { inProgress: false, error });
-    });
+async function runCareerAnalysisBackground(job: StartedAnalysis): Promise<void> {
+  try {
+    const result = await runCareerAnalysis(job.resume);
+    await finishCareerAnalysis(job.resume.id, job.token, job.inputHash, result, null);
+  } catch (err) {
+    logger.error({ err, resumeId: job.resume.id }, "Career analysis failed");
+    const message = err instanceof InvalidAnalysisError
+      ? INVALID_ANALYSIS_MESSAGE
+      : `커리어 분석 중 오류가 발생했습니다. 관리자에게 문의해주세요. (원인: ${err instanceof Error ? err.message : String(err)})`;
+    await finishCareerAnalysis(job.resume.id, job.token, job.inputHash, null, message);
+  }
 }
 
-// ─── 자동 커리어 분석 트리거 (업로드/생성/수정 후 재사용) ─────────────────
-// 예약(inProgress) 설정 후 AI 상태 점검, 백그라운드 실행까지 캡슐화한다.
-// 이미 진행 중이면 조용히 무시한다. Fire-and-forget 용도.
+async function launchCareerAnalysis(job: StartedAnalysis): Promise<string | null> {
+  try {
+    const health = await checkAIHealth();
+    if (!health.ok) {
+      const error = health.error || "AI 서버에 연결할 수 없습니다.";
+      await finishCareerAnalysis(job.resume.id, job.token, job.inputHash, null, error);
+      return error;
+    }
+  } catch (err) {
+    logger.error({ err, resumeId: job.resume.id }, "AI health check failed");
+    const error = "AI 연결 상태를 확인하지 못했습니다. 다시 시도해주세요.";
+    await finishCareerAnalysis(job.resume.id, job.token, job.inputHash, null, error);
+    return error;
+  }
+  void runCareerAnalysisBackground(job).catch(err => {
+    logger.error({ err, resumeId: job.resume.id }, "Career analysis result could not be saved");
+  });
+  return null;
+}
+
+// 신규 등록 시 최초 분석을 시작한다. 수정 후 분석은 사용자가 버튼으로 요청한다.
 export async function startCareerAnalysis(resumeId: number): Promise<void> {
-  const [resume] = await db.select().from(resumesTable)
-    .where(eq(resumesTable.id, resumeId));
-  if (!resume) return;
-
-  const existing = careerJobs.get(resumeId);
-  if (existing?.inProgress) {
-    // 진행 중 편집 — 재실행을 예약해두고(coalesce) 현재 실행 완료 시 최신본으로 재실행
-    careerJobs.set(resumeId, { ...existing, rerunRequested: true });
-    return;
-  }
-  careerJobs.set(resumeId, { inProgress: true, error: null });
-
-  const health = await checkAIHealth();
-  if (!health.ok) {
-    careerJobs.delete(resumeId); // 예약 해제
-    logger.error({ reason: health.error, resumeId }, "AI health check failed before auto career analysis");
-    careerJobs.set(resumeId, { inProgress: false, error: health.error });
-    return;
-  }
-
-  runCareerAnalysisBackground(resume);
+  const job = await claimCareerAnalysis(resumeId);
+  if (job.kind === "started") await launchCareerAnalysis(job);
 }
 
-// ─── POST: 커리어 분석 시작 ────────────────────────────────────────────────
 router.post("/resumes/:id/career-analysis", requireAuth, async (req, res): Promise<void> => {
   const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
-  const id = parseInt(rawId, 10);
-  if (isNaN(id)) { res.status(400).json({ error: "유효하지 않은 ID입니다." }); return; }
-
-  const [resume] = await db.select().from(resumesTable)
-    .where(and(eq(resumesTable.id, id), eq(resumesTable.userId, req.session.userId!)));
-  if (!resume) { res.status(404).json({ error: "이력서를 찾을 수 없습니다." }); return; }
-
-  // 중복 시작 방지 — 예약 설정을 동기적으로 수행(사이에 await 없음)해 경합 차단
-  const existing = careerJobs.get(id);
-  if (existing?.inProgress) {
+  const id = Number(rawId);
+  if (!Number.isSafeInteger(id) || id < 1) {
+    res.status(400).json({ error: "유효하지 않은 ID입니다." });
+    return;
+  }
+  const job = await claimCareerAnalysis(id, req.session.userId!);
+  if (job.kind === "missing") {
+    res.status(404).json({ error: "이력서를 찾을 수 없습니다." });
+    return;
+  }
+  if (job.kind === "running") {
     res.status(409).json({ error: "이미 커리어 분석이 진행 중입니다." });
     return;
   }
-  careerJobs.set(id, { inProgress: true, error: null });
-
-  // AI 연결 사전 점검 — AI 서버가 응답하지 않으면 시작하지 않고 즉시 안내
-  const health = await checkAIHealth();
-  if (!health.ok) {
-    careerJobs.delete(id); // 예약 해제
-    logger.error({ reason: health.error }, "AI health check failed before career analysis");
-    res.status(503).json({ error: health.error });
+  if (job.kind === "cached") {
+    res.json({ ...job.state, cached: true });
     return;
   }
-
+  const error = await launchCareerAnalysis(job);
+  if (error) {
+    res.status(503).json({ error });
+    return;
+  }
   res.status(202).json({ inProgress: true });
-
-  runCareerAnalysisBackground(resume);
 });
 
-// ─── GET: 커리어 분석 상태/결과 ────────────────────────────────────────────
 router.get("/resumes/:id/career-analysis", requireAuth, async (req, res): Promise<void> => {
   const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
-  const id = parseInt(rawId, 10);
-  if (isNaN(id)) { res.status(400).json({ error: "유효하지 않은 ID입니다." }); return; }
-
-  const [resume] = await db.select().from(resumesTable)
-    .where(and(eq(resumesTable.id, id), eq(resumesTable.userId, req.session.userId!)));
-  if (!resume) { res.status(404).json({ error: "이력서를 찾을 수 없습니다." }); return; }
-
-  const state = careerJobs.get(id);
-
-  let result: CareerAnalysisResult | null = null;
-  if (resume.careerAnalysisResult) {
-    try { result = JSON.parse(resume.careerAnalysisResult) as CareerAnalysisResult; }
-    catch { result = null; }
+  const id = Number(rawId);
+  if (!Number.isSafeInteger(id) || id < 1) {
+    res.status(400).json({ error: "유효하지 않은 ID입니다." });
+    return;
   }
-
-  res.json({
-    inProgress: state?.inProgress ?? false,
-    error: state?.error ?? null,
-    analyzedAt: resume.careerAnalyzedAt ? resume.careerAnalyzedAt.toISOString() : null,
-    result,
-  });
+  const state = await getCareerState(id, req.session.userId!);
+  if (!state) {
+    res.status(404).json({ error: "이력서를 찾을 수 없습니다." });
+    return;
+  }
+  res.json(state);
 });
 
 export default router;

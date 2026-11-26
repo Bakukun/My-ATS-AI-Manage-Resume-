@@ -14,6 +14,8 @@ import spellcheckRouter from "./spellcheck";
 import adminRouter from "./admin";
 import coverLetterRouter from "./cover-letter";
 
+import recommendedPostingsRouter from "./recommended-postings";
+
 const router: IRouter = Router();
 
 router.use(healthRouter);
@@ -25,6 +27,7 @@ router.use(resumesRouter);
 router.use(resumeUploadRouter);
 router.use(analysesRouter);
 router.use(careerAnalysisRouter);
+router.use(recommendedPostingsRouter);
 router.use(interviewsRouter);
 router.use(dashboardRouter);
 router.use(spellcheckRouter);

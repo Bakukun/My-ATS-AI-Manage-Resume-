@@ -1,6 +1,7 @@
 import { Router, type IRouter } from "express";
 import { eq, and } from "drizzle-orm";
-import { db, resumesTable } from "@workspace/db";
+import { db, resumesTable, type Resume } from "@workspace/db";
+import { updateResumePreservingAnalysis } from "../lib/career-analysis-store";
 import { requireAuth } from "../middlewares/auth";
 import { logger } from "../lib/logger";
 import { startCareerAnalysis } from "./career-analysis";
@@ -68,7 +69,7 @@ router.patch("/resumes/:id", requireAuth, async (req, res): Promise<void> => {
   if (isNaN(id)) { res.status(400).json({ error: "유효하지 않은 ID입니다." }); return; }
 
   const { title, content, coverLetter, desiredSalary, photoUrl, fileUrl } = req.body;
-  const updateData: Record<string, unknown> = {};
+  const updateData: Partial<Resume> = {};
   if (title        !== undefined) updateData.title        = title;
   if (content      !== undefined) updateData.content      = content;
   if (coverLetter  !== undefined) updateData.coverLetter  = coverLetter;
@@ -76,19 +77,9 @@ router.patch("/resumes/:id", requireAuth, async (req, res): Promise<void> => {
   if (photoUrl     !== undefined) updateData.photoUrl     = photoUrl;
   if (fileUrl      !== undefined) updateData.fileUrl      = fileUrl;
 
-  const [resume] = await db.update(resumesTable).set(updateData)
-    .where(and(eq(resumesTable.id, id), eq(resumesTable.userId, req.session.userId!)))
-    .returning();
+  const resume = await updateResumePreservingAnalysis(id, req.session.userId!, updateData);
   if (!resume) { res.status(404).json({ error: "이력서를 찾을 수 없습니다." }); return; }
   res.json(serializeResume(resume));
-
-  // 제목·본문·자기소개서가 수정된 경우 자동 커리어 분석 재실행 (fire-and-forget)
-  // (프롬프트가 title도 사용하므로 title 변경 시에도 재분석한다)
-  if (title !== undefined || content !== undefined || coverLetter !== undefined) {
-    startCareerAnalysis(resume.id).catch((err) => {
-      logger.error({ err, resumeId: resume.id }, "Auto career analysis trigger failed");
-    });
-  }
 });
 
 router.delete("/resumes/:id", requireAuth, async (req, res): Promise<void> => {

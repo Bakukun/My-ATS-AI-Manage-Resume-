@@ -1,4 +1,5 @@
 import OpenAI from "openai";
+import { aiFailureMessage } from "./ai-request-flow";
 import { eq, inArray } from "drizzle-orm";
 import { db, settingsTable } from "@workspace/db";
 
@@ -143,7 +144,7 @@ export async function getAI(): Promise<{ openai: OpenAI; model: string }> {
  * AI 서버 연결 상태를 사전 점검한다. (모델 목록 조회, 5초 타임아웃)
  * 실패 시 사용자에게 보여줄 한국어 메시지를 반환한다.
  */
-export type AIHealthCode = "ok" | "no_key" | "auth_error" | "unreachable" | "config_error";
+export type AIHealthCode = "ok" | "no_key" | "auth_error" | "policy_blocked" | "access_denied" | "unreachable" | "config_error";
 
 export async function checkAIHealth(): Promise<{ ok: boolean; code: AIHealthCode; error?: string }> {
   let config: AIConfig;
@@ -172,7 +173,10 @@ export async function checkAIHealth(): Promise<{ ok: boolean; code: AIHealthCode
     // HTTP 응답이 온 경우(404/405 등) 서버 자체는 살아있는 것 —
     // 일부 OpenAI 호환 프록시는 /models 엔드포인트를 지원하지 않는다.
     if (err instanceof OpenAI.APIError && typeof err.status === "number") {
-      if (err.status === 401 || err.status === 403) {
+      if (err.status === 403) {
+        return { ok: false, code: err.message.includes("security_policy_blocked") ? "policy_blocked" : "access_denied", error: aiFailureMessage(err) };
+      }
+      if (err.status === 401) {
         return {
           ok: false,
           code: "auth_error",

@@ -87,7 +87,7 @@ export default function ResumesPage() {
               )
             })}
           </div>
-          <div className="min-w-0">{selectedResume && <CareerAnalysisPanel resumeId={selectedResume.id} />}</div>
+          <div className="min-w-0">{selectedResume && <CareerAnalysisPanel resumeId={selectedResume.id} resumeRevision={JSON.stringify([selectedResume.title, selectedResume.content, selectedResume.coverLetter])} />}</div>
         </div>
       )}
     </div>
